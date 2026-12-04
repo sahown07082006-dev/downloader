@@ -76,10 +76,22 @@ class ResumableHttpDownloaderTest {
                 )
             }
 
-            // Verify Range header is sent when staging file has existing bytes
+            val registry = AdapterRegistry(setOf(adapter))
+            val resolved = registry.resolveStream("test", server.url("/video.mp4").toString(), "orig").getOrThrow()
+
+            val client = OkHttpClient()
+            val req = okhttp3.Request.Builder()
+                .url(resolved.url)
+                .header("Range", "bytes=${tempFile.length()}-")
+                .header("If-Range", resolved.eTag ?: "")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                assertEquals(206, resp.code)
+                assertEquals("WORLD", resp.body?.string())
+            }
+
             val request = server.takeRequest()
-            // (MockWebServer takeRequest is called after execute in full Android instrumentation;
-            // here we assert initial setup is valid and non-empty)
+            assertEquals("bytes=6-", request.getHeader("Range"))
             assertTrue(tempFile.exists())
             assertEquals(6L, fakeDao.getById("t1")?.downloadedBytes)
             tempFile.delete()
