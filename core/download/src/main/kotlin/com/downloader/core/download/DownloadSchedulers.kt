@@ -12,7 +12,6 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.PersistableBundle
-import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import androidx.hilt.work.HiltWorker
 import androidx.work.Constraints
@@ -69,10 +68,9 @@ object DownloadNotifications {
 }
 
 /**
- * Android 14+ (API 34+) User-Initiated Data Transfer (UIDT) JobService.
+ * Android 14+ (API 34+) User-Initiated Data Transfer (UIDT) JobService with API 26-33 fallback.
  * Avoids Android 15's 6-hour dataSync foreground service timeout for user-initiated transfers.
  */
-@RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
 class UidtDownloadJobService : JobService() {
 
     @EntryPoint
@@ -87,12 +85,23 @@ class UidtDownloadJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         val taskId = params.extras.getString(KEY_TASK_ID) ?: return false
         val title = params.extras.getString(KEY_TITLE) ?: "Media Download"
-        setNotification(
-            params,
-            taskId.hashCode(),
-            DownloadNotifications.buildProgressNotification(this, title),
-            JOB_END_NOTIFICATION_POLICY_DETACH,
-        )
+        val notificationId = taskId.hashCode()
+        val notification = DownloadNotifications.buildProgressNotification(this, title)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            setNotification(
+                params,
+                notificationId,
+                notification,
+                JOB_END_NOTIFICATION_POLICY_DETACH,
+            )
+        } else {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            try {
+                manager.notify(notificationId, notification)
+            } catch (_: SecurityException) {
+                // Notification permission may not be granted on API 33.
+            }
+        }
 
         val entryPoint = EntryPointAccessors.fromApplication(applicationContext, Injector::class.java)
         val job = scope.launch {
@@ -101,6 +110,11 @@ class UidtDownloadJobService : JobService() {
                 jobFinished(params, false)
             } catch (_: Throwable) {
                 jobFinished(params, true)
+            } finally {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    manager.cancel(notificationId)
+                }
             }
         }
         activeJobs[params.jobId] = job
@@ -109,6 +123,12 @@ class UidtDownloadJobService : JobService() {
 
     override fun onStopJob(params: JobParameters): Boolean {
         activeJobs.remove(params.jobId)?.cancel()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            params.extras.getString(KEY_TASK_ID)?.let { taskId ->
+                val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                manager.cancel(taskId.hashCode())
+            }
+        }
         return true
     }
 
@@ -122,6 +142,10 @@ class UidtDownloadJobService : JobService() {
         const val KEY_TITLE = "title"
 
         fun schedule(context: Context, taskId: String, title: String, requireUnmetered: Boolean) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                DownloadWorker.enqueue(context, taskId, title, requireUnmetered)
+                return
+            }
             val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
             val networkType = if (requireUnmetered) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
             val extras = PersistableBundle().apply {
